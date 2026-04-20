@@ -1,106 +1,85 @@
 import { createContext, useContext, useEffect, useState } from 'react';
-import { supabase, supabaseUrl, supabaseAnonKey } from '../services/supabaseClient';
+import { supabase } from '../services/supabaseClient';
 import { otpService } from '../services/otpService';
 
 const AuthContext = createContext();
 
 export const AuthProvider = ({ children }) => {
+  // Start as null user, not loading — app renders immediately
   const [user, setUser] = useState(null);
-  const [loading, setLoading] = useState(true);
+  const [loading, setLoading] = useState(false);
 
   useEffect(() => {
-    const checkSession = async () => {
-      try {
-        if (!supabaseUrl || !supabaseAnonKey) {
-          throw new Error('Supabase credentials missing');
-        }
-        const { data: { session } } = await supabase.auth.getSession();
+    // Silently check session in background — does NOT block rendering
+    supabase.auth.getSession()
+      .then(({ data: { session } }) => {
         setUser(session?.user ?? null);
-      } catch (err) {
-        console.error('Session check failed:', err.message);
-      } finally {
-        setLoading(false);
-      }
-    };
+      })
+      .catch((err) => {
+        console.warn('Session check failed (network issue):', err.message);
+      });
 
-    checkSession();
-
-    // Listen for auth changes
+    // Listen for auth state changes (login, logout, token refresh)
     const { data: { subscription } } = supabase.auth.onAuthStateChange((_event, session) => {
       setUser(session?.user ?? null);
-      setLoading(false);
     });
 
     return () => subscription?.unsubscribe();
   }, []);
 
+  /* ── SIGN IN ── */
   const signIn = async (email, password) => {
     const { data, error } = await supabase.auth.signInWithPassword({ email, password });
     if (error) throw error;
-    
-    // Log the login event
+
+    // Log event (non-blocking — don't throw if this fails)
     if (data?.user) {
-      const { error: logError } = await insertLog(data.user.id, data.user.email, data.user.user_metadata?.username || '', 'login');
-      if (logError) {
-        console.error('Login log insert failed:', logError);
-      }
+      supabase.from('user_logs').insert({
+        user_id:    data.user.id,
+        user_email: data.user.email,
+        username:   data.user.user_metadata?.username || '',
+        event_type: 'login',
+      }).then(({ error: e }) => e && console.warn('Login log failed:', e.message));
     }
     return data;
   };
 
-  /**
-   * CUSTOM SIGNUP (PHASE 1): 
-   * Sends the OTP via EmailJS instead of Supabase's built-in mailer.
-   */
+  /* ── SIGNUP PHASE 1: Send OTP via EmailJS, store in sessionStorage ── */
   const signUp = async (email) => {
-    // Generate and send the 6-digit code via EmailJS
     return await otpService.sendVerificationCode(email);
   };
 
-  /**
-   * CUSTOM SIGNUP (PHASE 2): 
-   * Verifies the code against the 'verifications' table.
-   */
+  /* ── SIGNUP PHASE 2: Verify OTP from sessionStorage ── */
   const verifyCustomCode = async (email, code) => {
     return await otpService.verifyCode(email, code);
   };
 
-  /**
-   * CUSTOM SIGNUP (PHASE 3): 
-   * Finalizes account creation in Supabase AFTER verification.
-   */
+  /* ── SIGNUP PHASE 3: Create Supabase account with username stored in metadata ── */
   const finalizeSignup = async (email, password, username) => {
-    const { data, error } = await supabase.auth.signUp({ 
-      email, 
+    const { data, error } = await supabase.auth.signUp({
+      email,
       password,
       options: {
-        data: { username }
-      }
+        data: { username }, // stored in user_metadata, accessible on every login
+      },
     });
 
     if (error) throw error;
-    
+
+    // Log signup (non-blocking)
     if (data?.user) {
-      if (!data.session) {
-         console.warn('No session returned after signup. Email confirmation might be enabled. RLS will likely block logging.');
-      }
-      const { error: logError } = await insertLog(data.user.id, data.user.email, username || '', 'signup_completed');
-      if (logError) {
-        console.error('Signup log insert failed:', logError);
-      }
+      supabase.from('user_logs').insert({
+        user_id:    data.user.id,
+        user_email: data.user.email,
+        username:   username || '',
+        event_type: 'signup_completed',
+      }).then(({ error: e }) => e && console.warn('Signup log failed:', e.message));
     }
+
     return data;
   };
 
-  const insertLog = async (userId, userEmail, username, eventType) => {
-    return await supabase.from('user_logs').insert({
-      user_id: userId,
-      user_email: userEmail,
-      username: username || '',
-      event_type: eventType
-    });
-  };
-
+  /* ── SIGN OUT ── */
   const signOut = async () => {
     const { error } = await supabase.auth.signOut();
     if (error) throw error;
@@ -108,10 +87,17 @@ export const AuthProvider = ({ children }) => {
   };
 
   return (
-    <AuthContext.Provider value={{ 
-      user, loading, signIn, signUp, verifyCustomCode, finalizeSignup, signOut 
+    <AuthContext.Provider value={{
+      user,
+      loading,
+      username: user?.user_metadata?.username || '',
+      signIn,
+      signUp,
+      verifyCustomCode,
+      finalizeSignup,
+      signOut,
     }}>
-      {!loading && children}
+      {children}
     </AuthContext.Provider>
   );
 };

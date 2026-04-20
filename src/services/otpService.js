@@ -1,29 +1,30 @@
 import emailjs from '@emailjs/browser';
-import { supabase } from './supabaseClient';
+
+const OTP_KEY = 'ai_prep_otp';
+const OTP_TTL = 15 * 60 * 1000; // 15 minutes
 
 export const otpService = {
   /**
-   * Generates a 6-digit OTP, stores it in Supabase 'verifications' table,
+   * Generates a 6-digit OTP, stores it in sessionStorage (no Supabase needed),
    * and sends it to the user via EmailJS.
    */
   async sendVerificationCode(email) {
     const code = Math.floor(100000 + Math.random() * 900000).toString();
 
     try {
-      // 1. Store the code in your Supabase 'verifications' table
-      // Ensure you have run the SQL to create this table!
-      const { error: dbError } = await supabase
-        .from('verifications')
-        .upsert([{ email, code, created_at: new Date() }], { onConflict: 'email' });
+      // 1. Store OTP in localStorage with expiry (survives page reloads)
+      localStorage.setItem(OTP_KEY, JSON.stringify({
+        email,
+        code,
+        expiresAt: Date.now() + OTP_TTL,
+      }));
 
-      if (dbError) throw new Error('Database error storing OTP: ' + dbError.message);
-
-      // 2. Send the email via EmailJS (MATCHING YOUR TEMPLATE)
+      // 2. Send the email via EmailJS
       const templateParams = {
-        to_email: email, // This is your recipient variable
-        passcode: code,  // YOUR {{passcode}} variable
-        time: new Date(Date.now() + 15 * 60000).toLocaleTimeString(), // YOUR {{time}} variable (15 mins from now)
-        message: `Welcome! Your AI Interview Prep code is: ${code}`
+        to_email: email,
+        passcode: code,
+        time: new Date(Date.now() + OTP_TTL).toLocaleTimeString(),
+        message: `Welcome! Your AI Interview Prep code is: ${code}`,
       };
 
       const response = await emailjs.send(
@@ -34,42 +35,50 @@ export const otpService = {
       );
 
       if (response.status !== 200) {
-        throw new Error('EmailJS failed to send email');
+        throw new Error('Failed to send verification email. Please try again.');
       }
 
       console.log('OTP sent successfully via EmailJS!');
       return true;
     } catch (error) {
+      // Clean up on failure
+      localStorage.removeItem(OTP_KEY);
       console.error('sendVerificationCode Error:', error);
       throw error;
     }
   },
 
   /**
-   * Verifies the code entered by the user against the database.
+   * Verifies the code entered by the user against sessionStorage.
    */
   async verifyCode(email, enteredCode) {
     try {
-      const { data, error } = await supabase
-        .from('verifications')
-        .select('code')
-        .eq('email', email)
-        .single();
-
-      if (error || !data) {
-        throw new Error('Verification record not found. Please request a new code.');
+      const raw = localStorage.getItem(OTP_KEY);
+      if (!raw) {
+        throw new Error('No verification code found. Please request a new one.');
       }
 
-      if (data.code === enteredCode) {
-        // Success! Delete the code so it cannot be reused
-        await supabase.from('verifications').delete().eq('email', email);
-        return true;
-      } else {
+      const { email: storedEmail, code, expiresAt } = JSON.parse(raw);
+
+      if (storedEmail !== email) {
+        throw new Error('Email mismatch. Please request a new code.');
+      }
+
+      if (Date.now() > expiresAt) {
+        localStorage.removeItem(OTP_KEY);
+        throw new Error('Verification code has expired. Please request a new one.');
+      }
+
+      if (code !== enteredCode.trim()) {
         throw new Error('Invalid verification code. Please try again.');
       }
+
+      // Success — remove code so it cannot be reused
+      localStorage.removeItem(OTP_KEY);
+      return true;
     } catch (error) {
       console.error('verifyCode Error:', error);
       throw error;
     }
-  }
+  },
 };
